@@ -104,7 +104,28 @@ export function toolSummaryInput(inp: any): string {
 
 export function openDb(readonly = true) {
   if (!existsSync(DB_PATH)) return undefined
-  return new Database(DB_PATH, readonly ? { readonly: true } : { readwrite: true })
+  const db = new Database(DB_PATH, readonly ? { readonly: true } : { readwrite: true })
+  if (!readonly) db.exec("PRAGMA foreign_keys = ON")
+  return db
+}
+
+type ParsedPart = { ordinal: number; data: any }
+
+function loadPartsByMessage(db: Database, sessionID: string): Map<string, ParsedPart[]> {
+  const map = new Map<string, ParsedPart[]>()
+  try {
+    const rows = db
+      .query(`SELECT message_id, ordinal, data FROM session_part WHERE session_id = ? ORDER BY ordinal ASC`)
+      .all(sessionID) as { message_id: string; ordinal: number; data: string }[]
+    for (const r of rows) {
+      try {
+        const list = map.get(r.message_id) ?? []
+        list.push({ ordinal: r.ordinal, data: JSON.parse(r.data) })
+        map.set(r.message_id, list)
+      } catch {}
+    }
+  } catch {}
+  return map
 }
 
 export function listSessions(limit = 120): SessionRow[] {
@@ -144,6 +165,7 @@ export function loadSessionItems(sessionID: string): { info?: SessionRow; items:
     const rows = db
       .query(`SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC`)
       .all(sessionID) as { id: string; type: string; seq: number; time_created: number; data: string }[]
+    const partsByMsg = loadPartsByMessage(db, sessionID)
 
     let compactionSeq = 0
     let keepID: string | undefined
@@ -218,8 +240,11 @@ export function loadSessionItems(sessionID: string): { info?: SessionRow; items:
           created,
         })
       } else if (r.type === "assistant") {
-        const content = Array.isArray(d.content) ? d.content : []
-        if (!content.length) {
+        const inline = Array.isArray(d.content) ? d.content : []
+        const parts = inline.length
+          ? inline.map((p: any, idx: number) => ({ idx, p }))
+          : (partsByMsg.get(r.id) ?? []).map((pr) => ({ idx: pr.ordinal, p: pr.data }))
+        if (!parts.length) {
           const err = d.error ? JSON.stringify(d.error) : "(empty assistant turn)"
           items.push({
             key: `${r.id}:msg`,
@@ -240,7 +265,7 @@ export function loadSessionItems(sessionID: string): { info?: SessionRow; items:
           })
           continue
         }
-        content.forEach((p: any, idx: number) => {
+        for (const { idx, p } of parts) {
           if (p?.type === "text" || p?.type === "reasoning") {
             const txt = String(p.text ?? "")
             const kind: ItemKind = p.type === "reasoning" ? "reasoning" : "text"
@@ -286,7 +311,7 @@ export function loadSessionItems(sessionID: string): { info?: SessionRow; items:
               created,
             })
           }
-        })
+        }
       }
     }
     return { info, items, compactionSeq }
@@ -297,7 +322,7 @@ export function loadSessionItems(sessionID: string): { info?: SessionRow; items:
   }
 }
 
-type MsgRow = { id: string; type: string; seq: number; data: string }
+type MsgRow = { id: string; type: string; seq: number; data: string; parts?: any[] }
 
 const ia = (s?: string) => (s ? Math.round(s.length / 4) : 0)
 
@@ -308,7 +333,7 @@ function mediaTokens(mime?: string): number {
   return 0
 }
 
-function estRowTokens(type: string, d: any, textOnly = false): number {
+function estRowTokens(type: string, d: any, textOnly = false, parts?: any[]): number {
   if (type === "user" || type === "synthetic" || type === "system") {
     let t = ia(String(d?.text ?? ""))
     if (!textOnly && Array.isArray(d?.files)) {
@@ -319,7 +344,8 @@ function estRowTokens(type: string, d: any, textOnly = false): number {
   if (type === "compaction") return ia(String(d?.summary ?? ""))
   if (type === "assistant") {
     let t = 0
-    for (const p of Array.isArray(d?.content) ? d.content : []) {
+    const content = Array.isArray(d?.content) && d.content.length ? d.content : (parts ?? [])
+    for (const p of content) {
       if (p?.type === "text" || (p?.type === "reasoning" && !textOnly)) {
         t += ia(String(p.text ?? ""))
       } else if (p?.type === "tool") {
@@ -374,15 +400,21 @@ function estActiveTokensUpTo(rows: MsgRow[], maxSeq: number): number {
   }
   let total = 0
   for (const { r, d } of parsed) {
-    if (r.seq >= keepSeq) total += estRowTokens(r.type, d, r.seq < compSeq)
+    if (r.seq >= keepSeq) total += estRowTokens(r.type, d, r.seq < compSeq, r.parts)
   }
   return total
 }
 
 function readMsgRows(db: Database, sessionID: string): MsgRow[] {
-  return db
+  const rows = db
     .query(`SELECT id, type, seq, data FROM session_message WHERE session_id = ? ORDER BY seq ASC`)
     .all(sessionID) as MsgRow[]
+  const partsByMsg = loadPartsByMessage(db, sessionID)
+  for (const r of rows) {
+    const parts = partsByMsg.get(r.id)
+    if (parts?.length) r.parts = parts.map((p) => p.data)
+  }
+  return rows
 }
 
 export function recalcLastAssistantTokens(db: Database, sessionID: string, rowsBefore?: MsgRow[]) {
@@ -450,24 +482,35 @@ export function mutateItem(
     }
     if (action === "delete") {
       if (item.partIdx !== null) {
-        const row = db.query(`SELECT data FROM session_message WHERE id = ?`).get(item.msgId) as { data: string } | undefined
-        if (!row) return "Message not found"
-        const d = JSON.parse(row.data)
-        if (Array.isArray(d.content) && d.content.length > 1) {
-          d.content.splice(item.partIdx, 1)
-          db.query(`UPDATE session_message SET data = ?, time_updated = ? WHERE id = ?`).run(JSON.stringify(d), nowMs, item.msgId)
-          if (!skipRecalc) recalcLastAssistantTokens(db, sid, rowsBefore)
-          return `Removed part [${item.partIdx}] from #${item.seq}`
+        let partCount = 0
+        try {
+          partCount =
+            (db.query(`SELECT count(*) as c FROM session_part WHERE message_id = ?`).get(item.msgId) as { c: number } | undefined)
+              ?.c ?? 0
+        } catch {}
+        if (partCount > 0) {
+          if (partCount > 1) {
+            db.query(`DELETE FROM session_part WHERE message_id = ? AND ordinal = ?`).run(item.msgId, item.partIdx)
+            db.query(`UPDATE session_message SET time_updated = ? WHERE id = ?`).run(nowMs, item.msgId)
+            if (!skipRecalc) recalcLastAssistantTokens(db, sid, rowsBefore)
+            return `Removed part [${item.partIdx}] from #${item.seq}`
+          }
+        } else {
+          const row = db.query(`SELECT data FROM session_message WHERE id = ?`).get(item.msgId) as { data: string } | undefined
+          if (!row) return "Message not found"
+          const d = JSON.parse(row.data)
+          if (Array.isArray(d.content) && d.content.length > 1) {
+            d.content.splice(item.partIdx, 1)
+            db.query(`UPDATE session_message SET data = ?, time_updated = ? WHERE id = ?`).run(JSON.stringify(d), nowMs, item.msgId)
+            if (!skipRecalc) recalcLastAssistantTokens(db, sid, rowsBefore)
+            return `Removed part [${item.partIdx}] from #${item.seq}`
+          }
         }
       }
       db.query(`DELETE FROM session_message WHERE id = ?`).run(item.msgId)
       if (!skipRecalc) recalcLastAssistantTokens(db, sid, rowsBefore)
       return `Deleted message #${item.seq}`
     }
-
-    const row = db.query(`SELECT data FROM session_message WHERE id = ?`).get(item.msgId) as { data: string } | undefined
-    if (!row) return "Message not found"
-    const d = JSON.parse(row.data)
 
     const computeText = (orig: string, fallbackStub: string) => {
       if (action === "edit") return newText ?? orig
@@ -477,15 +520,7 @@ export function mutateItem(
       return orig
     }
 
-    if (item.partIdx === null) {
-      if (item.msgType === "compaction") {
-        d.summary = computeText(String(d.summary ?? ""), "[compaction summary cleared]")
-      } else {
-        d.text = computeText(String(d.text ?? ""), "[cleared]")
-      }
-    } else {
-      const part = d.content?.[item.partIdx]
-      if (!part) return "Part not found"
+    const mutatePart = (part: any) => {
       if (part.type === "text" || part.type === "reasoning") {
         part.text = computeText(String(part.text ?? ""), "[cleared]")
       } else if (part.type === "tool") {
@@ -498,6 +533,44 @@ export function mutateItem(
           st.content = [{ type: "text", text: updated }]
         }
       }
+    }
+
+    if (item.partIdx !== null) {
+      let partRow: { data: string } | undefined
+      try {
+        partRow = db
+          .query(`SELECT data FROM session_part WHERE message_id = ? AND ordinal = ?`)
+          .get(item.msgId, item.partIdx) as { data: string } | undefined
+      } catch {}
+      if (partRow) {
+        const part = JSON.parse(partRow.data)
+        mutatePart(part)
+        db.query(`UPDATE session_part SET data = ?, time_updated = ? WHERE message_id = ? AND ordinal = ?`).run(
+          JSON.stringify(part),
+          nowMs,
+          item.msgId,
+          item.partIdx,
+        )
+        db.query(`UPDATE session_message SET time_updated = ? WHERE id = ?`).run(nowMs, item.msgId)
+        if (!skipRecalc) recalcLastAssistantTokens(db, sid, rowsBefore)
+        return `${action} applied to #${item.seq}`
+      }
+    }
+
+    const row = db.query(`SELECT data FROM session_message WHERE id = ?`).get(item.msgId) as { data: string } | undefined
+    if (!row) return "Message not found"
+    const d = JSON.parse(row.data)
+
+    if (item.partIdx === null) {
+      if (item.msgType === "compaction") {
+        d.summary = computeText(String(d.summary ?? ""), "[compaction summary cleared]")
+      } else {
+        d.text = computeText(String(d.text ?? ""), "[cleared]")
+      }
+    } else {
+      const part = d.content?.[item.partIdx]
+      if (!part) return "Part not found"
+      mutatePart(part)
     }
 
     db.query(`UPDATE session_message SET data = ?, time_updated = ? WHERE id = ?`).run(JSON.stringify(d), nowMs, item.msgId)
